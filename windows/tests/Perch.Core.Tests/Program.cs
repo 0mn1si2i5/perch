@@ -20,6 +20,11 @@ static class Program
             DshSharedContractTests.Run();
             return;
         }
+        if (args.Length == 1 && args[0] == "--quota-check")
+        {
+            QuotaLoginTests.Run().GetAwaiter().GetResult();
+            return;
+        }
         if (args.Length == 1 && args[0] == "--insights-check")
         {
             var checkRoot = Path.Combine(Path.GetTempPath(), "perch-insights-" + Guid.NewGuid().ToString("N"));
@@ -164,6 +169,7 @@ static class Program
             var scaled = PanelPlacement.Compute(new Bounds(1920, 0, 2560, 1440), new Bounds(2000, 1200, 285, 472), 510, 855, 18);
             Check(scaled.X == 2303 && scaled.Y == 585 && scaled.Width == 510, "Physical origins and scaled dimensions stay separate");
             Check(Sessions.Status("error", true, DateTimeOffset.UtcNow) == "遇到问题", "Failed tasks must remain distinct from stopped tasks");
+            QuotaLoginTests.Run().GetAwaiter().GetResult();
             FixtureTests.Run(root);
             DshSharedContractTests.Run();
             DshTests.Run(root).GetAwaiter().GetResult();

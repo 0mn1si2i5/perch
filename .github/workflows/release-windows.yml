@@ -31,4 +31,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $version = (Get-Content windows/VERSION -Raw).Trim()
+          # Paired releases may already have a verified package staged.
+          gh release view $env:GITHUB_REF_NAME --json tagName 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Output "Keeping the existing release for $env:GITHUB_REF_NAME."
+            exit 0
+          }
           gh release create $env:GITHUB_REF_NAME "dist.noindex/windows/releases/Perch-Windows-$version-x64.zip" dist.noindex/windows/releases/SHA256SUMS --title "Perch Windows $version" --notes-file release-notes.md --prerelease --verify-tag

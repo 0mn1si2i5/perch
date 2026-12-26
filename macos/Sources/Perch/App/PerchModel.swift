@@ -72,6 +72,7 @@ final class PerchModel: ObservableObject {
     @Published var notifySessionChanges = UserDefaults.standard.object(forKey: "notifySessionChanges") as? Bool ?? true {
         didSet { UserDefaults.standard.set(notifySessionChanges, forKey: "notifySessionChanges") }
     }
+    private let claudeQuery: (URL, Bool) -> Result<ClaudeQuota.Answer, ClaudeQuota.Failure>
     private var quotaThrottle = QuotaThrottle()
     private var quotaRetryAfter: [String: Date] = [:]
     private var quotaTimer: Timer?
@@ -89,6 +90,9 @@ final class PerchModel: ObservableObject {
     private var localReaders: [String: LocalProviderSessionReader] = [:]
     /// Claude account → the organization its last live query used. History samples are matched against it.
     private var claudeOrganizations: [String: String] = [:]
+    // Local usage events do not all name their owner. After a login change
+    // discard anything recorded before we observed the new identity.
+    private var claudeCacheAfter: [String: Date] = [:]
     private var trackers: [String: SessionChangeTracker] = [:]
     private let worker = DispatchQueue(label: "com.omnis.perch.poll", qos: .utility)
     private var reading = false
@@ -97,9 +101,11 @@ final class PerchModel: ObservableObject {
 
     init(store: AccountStore = .standard(), launcher: Launcher = .live(), feedbackLifetime: TimeInterval = 6,
          pasteboard: NSPasteboard = .general,
+         claudeQuery: @escaping (URL, Bool) -> Result<ClaudeQuota.Answer, ClaudeQuota.Failure> = ClaudeQuota.live,
          notificationSender: @escaping (PerchNotice, @escaping (Bool) -> Void) -> Void = {
              PerchNotifications.shared.send($0, completion: $1)
          }) {
+        self.claudeQuery = claudeQuery
         self.store = store
         self.providerUsageCache = ProviderUsageCache(root: store.root)
         self.dshService = DshService(root: store.root)
@@ -240,6 +246,7 @@ final class PerchModel: ObservableObject {
             claudeSessions[account.id] = nil
             trackers[account.id] = nil
             quotas[account.id] = nil
+            claudeCacheAfter[account.id] = nil
             quotaThrottle.reset(account.id)
             quotaRetryAfter[account.id] = nil
             refreshDiscovered()
@@ -331,6 +338,18 @@ final class PerchModel: ObservableObject {
         let now = Date()
         if let retry = quotaRetryAfter[account.id], retry > now {
             if manual { message = "Claude 正在限制查询，请在 \(QuotaFormat.resetTimestamp(retry)) 后重试。" }
+            // A retry deadline only blocks the network request. The client can
+            // switch logins in the same directory while it is in effect.
+            quotaQueue.async { [weak self] in
+                let owner = ClaudeQuota.signedInAccount(dataDir: URL(fileURLWithPath: account.profilePath))
+                DispatchQueue.main.async {
+                    guard let self, self.quotaRetryAfter[account.id] == retry,
+                          self.accounts.contains(where: { $0.id == account.id && $0.profilePath == account.profilePath }) else { return }
+                    let display = self.matchingClaudeQuota(account.id, owner: owner)
+                        ?? QuotaDisplay.claude(nil, owner: owner).applyingClaude(.failure(.rateLimited(retry.timeIntervalSinceNow)), now: Date())
+                    self.setQuota(display, for: account.id)
+                }
+            }
             return
         }
         if manual { quotaThrottle.reset(account.id) }
@@ -338,19 +357,23 @@ final class PerchModel: ObservableObject {
         if live { refreshingQuotas.insert(account.id) }
         let rollouts = (snapshots[account.id]?.tasks ?? []).sorted { $0.updatedAt > $1.updatedAt }.compactMap(\.rolloutPath).prefix(5)
         let organizations = claudeOrganizations
+        let cacheAfter = claudeCacheAfter[account.id] ?? .distantPast
+        let query = claudeQuery
         quotaQueue.async { [weak self] in
             let dataDir = URL(fileURLWithPath: account.profilePath)
             let owner = account.app == .claude ? ClaudeQuota.signedInAccount(dataDir: dataDir) : nil
             // History samples are kept per organization; never show another account's organization.
             let cache = account.app == .claude
                 ? ClaudeQuotaCache.latest(dataDir: dataDir, organization: owner.flatMap { organizations[$0] },
-                                          excluding: Set(organizations.filter { $0.key != owner }.values))
+                                          excluding: Set(organizations.filter { $0.key != owner }.values), after: cacheAfter)
                 : QuotaCache.latest(rollouts: Array(rollouts))
             DispatchQueue.main.async {
                 guard let self, self.accounts.contains(where: { $0.id == account.id && $0.profilePath == account.profilePath }) else { return }
                 if account.app == .claude {
-                    let current = QuotaDisplay.claude(self.quotas[account.id], signedIn: owner)
-                    if let cache, current == nil || cache.observedAt > (current?.observedAt ?? .distantPast) {
+                    let current = self.matchingClaudeQuota(account.id, owner: owner)
+                    if let cache, owner != nil,
+                       cache.observedAt > (self.claudeCacheAfter[account.id] ?? .distantPast),
+                       cache.observedAt > (current?.observedAt ?? .distantPast) {
                         var display = QuotaDisplay.claude(cache, owner: owner)
                         display.liveFailure = current?.liveFailure
                         self.setQuota(display, for: account.id)
@@ -362,14 +385,26 @@ final class PerchModel: ObservableObject {
             }
             guard live else { return }
             if account.app == .claude {
-                let result = ClaudeQuota.live(dataDir: URL(fileURLWithPath: account.profilePath), interactive: manual)
+                let result = query(dataDir, manual)
+                let currentOwner = ClaudeQuota.signedInAccount(dataDir: dataDir)
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.refreshingQuotas.remove(account.id)
                     guard self.accounts.contains(where: { $0.id == account.id && $0.profilePath == account.profilePath }) else { return }
                     if case .failure(.rateLimited(let delay)) = result { self.quotaRetryAfter[account.id] = Date().addingTimeInterval(delay) }
                     else { self.quotaRetryAfter[account.id] = nil }
-                    if case .success(let answer) = result { self.claudeOrganizations[answer.account] = answer.organization }
+                    // A response may arrive after the owner has already switched.
+                    let answer = try? result.get()
+                    guard currentOwner == owner, answer == nil || answer?.account == currentOwner else {
+                        // Retain the identity even without a reading: the owner can
+                        // switch back before our next refresh, leaving newer history.
+                        self.claudeCacheAfter[account.id] = Date()
+                        var empty = QuotaDisplay.claude(nil, owner: currentOwner)
+                        empty.liveFailure = "登录状态已变化，请刷新额度。"
+                        self.setQuota(empty, for: account.id)
+                        return
+                    }
+                    if let answer { self.claudeOrganizations[answer.account] = answer.organization }
                     let current = QuotaDisplay.claude(self.quotas[account.id], signedIn: owner) ?? .claude(nil, owner: owner)
                     self.setQuota(current.applyingClaude(result, now: Date()), for: account.id)
                 }
@@ -383,6 +418,11 @@ final class PerchModel: ObservableObject {
                 }
             }
         }
+    }
+
+    private func matchingClaudeQuota(_ id: String, owner: String?) -> QuotaDisplay? {
+        if let previous = quotas[id], previous.owner != owner { claudeCacheAfter[id] = Date() }
+        return QuotaDisplay.claude(quotas[id], signedIn: owner)
     }
 
     private func setQuota(_ display: QuotaDisplay?, for id: String) {
@@ -755,6 +795,7 @@ final class PerchModel: ObservableObject {
         }
         accounts = store.accounts
         snapshots[account.id] = nil
+        claudeCacheAfter[account.id] = nil
         providerUsage[account.id] = nil
         providerUsageErrors[account.id] = nil
         providerUsageCached.remove(account.id)
@@ -776,6 +817,7 @@ final class PerchModel: ObservableObject {
             try store.relocate(id: account.id, profilePath: url.path)
             accounts = store.accounts
             quotas[account.id] = nil
+            claudeCacheAfter[account.id] = nil
             trackers[account.id] = nil   // the new folder's conversations are a new baseline
             quotaThrottle.reset(account.id)
             quotaRetryAfter[account.id] = nil
@@ -860,18 +902,46 @@ final class PerchModel: ObservableObject {
         return !FileManager.default.fileExists(atPath: account.profilePath)
     }
 
-    func rows(for account: Account) -> [SessionRow] {
+    // Resolve each row in its account. Two clients can report the same session ID.
+    struct WaitingSection {
+        let account: Account
         let rows: [SessionRow]
+    }
+
+    var waitingSections: [WaitingSection] {
+        groups.flatMap(\.accounts).compactMap { account in
+            let waiting = unorderedRows(for: account).filter { $0.status == .waiting }
+            guard !waiting.isEmpty else { return nil }
+            // Ranks depend only on ID. Filtering first preserves the relative order of ties.
+            let ordered = waiting.count == 1 ? waiting
+                : sessionOrder.ordered(waiting, accountID: account.id, id: { $0.id })
+            return WaitingSection(account: account, rows: ordered)
+        }
+    }
+
+    // A poll or profile change can invalidate a menu item while the menu is open.
+    func waitingSession(_ id: String, in previous: Account) -> (account: Account, row: SessionRow)? {
+        guard let account = accounts.first(where: { $0.id == previous.id }),
+              account.app == previous.app, account.profilePath == previous.profilePath,
+              account.sessionRoot == previous.sessionRoot,
+              let row = unorderedRows(for: account).first(where: { $0.id == id && $0.status == .waiting })
+        else { return nil }
+        return (account, row)
+    }
+
+    func rows(for account: Account) -> [SessionRow] {
+        sessionOrder.ordered(unorderedRows(for: account), accountID: account.id, id: { $0.id })
+    }
+
+    private func unorderedRows(for account: Account) -> [SessionRow] {
         if account.dshWeb != nil {
-            return sessionOrder.ordered((dshSnapshots[account.id]?.sessions ?? []).map { SessionRow(kind: .dshWeb($0)) },
-                                        accountID: account.id, id: { $0.id })
+            return (dshSnapshots[account.id]?.sessions ?? []).map { SessionRow(kind: .dshWeb($0)) }
         }
         switch account.app {
-        case .codex: rows = (snapshots[account.id]?.tasks ?? []).map { SessionRow(kind: .codex($0)) }
-        case .claude: rows = (claudeSessions[account.id] ?? []).map { SessionRow(kind: .claude($0)) }
-        default: rows = (localSessions[account.id] ?? []).map { SessionRow(kind: .local($0)) }
+        case .codex: return (snapshots[account.id]?.tasks ?? []).map { SessionRow(kind: .codex($0)) }
+        case .claude: return (claudeSessions[account.id] ?? []).map { SessionRow(kind: .claude($0)) }
+        default: return (localSessions[account.id] ?? []).map { SessionRow(kind: .local($0)) }
         }
-        return sessionOrder.ordered(rows, accountID: account.id, id: { $0.id })
     }
 
     func emptyText(for account: Account) -> String {

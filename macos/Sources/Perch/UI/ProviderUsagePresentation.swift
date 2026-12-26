@@ -7,14 +7,22 @@ enum ProviderUsagePresentation {
         let label: String
         let value: String
         let unit: String?
+        var lowRemaining = false
     }
 
     static func windows(_ usage: ProviderUsage) -> [QuotaWindow] {
-        usage.metrics.compactMap { metric in
+        let grouped = usage.metrics.contains { pool($0.label) != nil }
+        let values: [QuotaWindow] = usage.metrics.compactMap { metric in
             guard let remaining = metric.remainingPercent, remaining.isFinite, (0...100).contains(remaining),
                   let minutes = minutes(metric.label) else { return nil }
-            return QuotaWindow(minutes: minutes, usedPercent: 100 - remaining, resetsAt: metric.resetsAt, pool: pool(metric.label))
-        }.sorted { ($0.minutes, $0.pool == nil ? 0 : 1) < ($1.minutes, $1.pool == nil ? 0 : 1) }
+            let name = grouped && metric.label.hasPrefix("Gemini Models · ") ? "Gemini" : pool(metric.label)
+            return QuotaWindow(minutes: minutes, usedPercent: 100 - remaining, resetsAt: metric.resetsAt, pool: name)
+        }
+        func order(_ window: QuotaWindow) -> (String, Int) {
+            let pool = window.pool == "Gemini" ? "" : window.pool ?? ""
+            return (pool, window.minutes)
+        }
+        return values.sorted { order($0) < order($1) }
     }
 
     static func display(usage: ProviderUsage?, error: String?, cached: Bool = false) -> QuotaDisplay {
@@ -23,21 +31,27 @@ enum ProviderUsagePresentation {
                             cached: usage != nil && (cached || error != nil), liveFailure: error)
     }
 
-    static func rows(_ usage: ProviderUsage) -> [Row] {
+    static func rows(_ usage: ProviderUsage, now: Date = Date()) -> [Row] {
         if let balances = balances(usage.metrics) { return balances }
         return usage.metrics.compactMap { metric in
             if let remaining = metric.remainingPercent {
                 guard minutes(metric.label) == nil else { return nil }
+                if let reset = metric.resetsAt, reset <= now {
+                    return Row(label: metric.label, value: "已重置", unit: nil)
+                }
                 let value = remaining.isFinite && (0...100).contains(remaining)
-                    ? String(Int((100 - remaining).rounded())) + "%" : "暂无数据"
-                return Row(label: metric.label, value: value, unit: nil)
+                    ? "剩余 " + QuotaFormat.percent(remaining) : "暂无数据"
+                return Row(label: metric.label, value: value, unit: nil, lowRemaining: (0...10).contains(remaining))
             }
             return Row(label: metric.label, value: metric.value ?? "暂无数据", unit: nil)
         }
     }
 
-    static func details(_ usage: ProviderUsage) -> String {
+    static func details(_ usage: ProviderUsage, now: Date = Date()) -> String {
         let metrics = usage.metrics.map { metric in
+            if metric.remainingPercent != nil, let reset = metric.resetsAt, reset <= now {
+                return metric.label + "：已重置，" + QuotaFormat.resetTimestamp(reset)
+            }
             let value = metric.value ?? metric.remainingPercent.map {
                 String(format: "剩余 %.1f%%", locale: Locale(identifier: "en_US_POSIX"), $0)
             } ?? "暂无数据"
@@ -47,7 +61,7 @@ enum ProviderUsagePresentation {
         return (metrics + [usage.summary, "记录时间：" + QuotaFormat.resetTimestamp(usage.observedAt)]).joined(separator: "\n")
     }
 
-    /// The main Gemini pool keeps the plain 5h／周 labels; any other named pool is shown before the duration.
+    /// A lone main pool needs no prefix. In a mixed view both pools are named.
     private static func pool(_ label: String) -> String? {
         let parts = label.components(separatedBy: " · ")
         guard parts.count > 1, parts[0] != "Gemini Models" else { return nil }

@@ -50,24 +50,65 @@ public sealed class Command(Action action, Func<bool>? can = null) : ICommand
 public sealed class QuotaRowModel : Observable
 {
     public QuotaWindow Value { get; private set; } = new("", 0, null);
-    public string Label => Value.Name;
-    public string Percent => $"{Value.Used:0.#}%";
-    public string ColorKey => Value.Used >= 90 ? "Red" : Value.Used >= 70 ? "Amber" : "TextPrimary";
-    public string Reset => Value.Resets is not DateTimeOffset at ? "" : at <= DateTimeOffset.UtcNow ? "已重置 · 待更新用量" : at - DateTimeOffset.UtcNow is var left && left.TotalHours >= 24 ? $"{(int)Math.Ceiling(left.TotalDays)} 天后重置" : $"{Math.Max(1, (int)Math.Ceiling(left.TotalHours))} 小时后重置";
-    public string Tip => $"已用 {Value.Used:0.#}% · 剩余 {100 - Value.Used:0.#}%\n{Value.Resets?.LocalDateTime:yyyy-MM-dd HH:mm}";
-
-    public void Update(QuotaWindow value)
+    public bool Placeholder { get; init; }
+    public string Label => Value.Name switch
     {
-        if (Value != value)
+        "5h" => "5 小时",
+        "周" => "每周",
+        "1天" => "每天",
+        "Sonnet 周" => "Sonnet · 每周",
+        "Opus 周" => "Opus · 每周",
+        _ => Value.Name
+    };
+    public bool HasReading { get; private set; }
+    public double Remaining => HasReading ? Math.Clamp(100 - Value.Used, 0, 100) : 0;
+    public double Fraction => Remaining / 100;
+    public string Percent => HasReading ? "剩余 " + Format(Remaining) : Placeholder ? "暂无数据" : "已重置";
+    public string ColorKey => !HasReading ? "TextSecondary" : Remaining <= 10 ? "Red" : "TextPrimary";
+    public string Reset { get; private set; } = "";
+    public string? Tip => Placeholder ? "本地记录无法确认当前 5 小时用量。点击账号旁的刷新按钮同步。"
+        : !HasReading ? null
+        : $"{Label} · 已用 {Format(Value.Used)}，剩余 {Format(Remaining)}\n" +
+            (Value.Resets is { } at ? $"重置时间 {at.ToLocalTime():yyyy-MM-dd HH:mm:ss zzz}" : "重置时间未知");
+
+    private static string Format(double percent) => percent switch
+    {
+        > 0 and < 1 => "<1%",
+        > 99 and < 100 => ">99%",
+        _ => $"{Math.Round(percent)}%"
+    };
+
+    private static string Countdown(DateTimeOffset at, DateTimeOffset now)
+    {
+        var left = at - now;
+        if (left.TotalDays >= 1)
+        {
+            var local = at.ToLocalTime();
+            return $"周{"日一二三四五六"[(int)local.DayOfWeek]} {local:HH:mm} 重置";
+        }
+        if (left.TotalMinutes < 1) return "不到1分钟后重置";
+        if (left.Hours == 0) return $"{left.Minutes}分钟后重置";
+        return left.Minutes == 0 ? $"{left.Hours}小时后重置" : $"{left.Hours}小时{left.Minutes}分后重置";
+    }
+
+    public void Update(QuotaWindow value) => Update(value, DateTimeOffset.UtcNow);
+
+    public void Update(QuotaWindow value, DateTimeOffset now)
+    {
+        bool hasReading = !Placeholder && (value.Resets == null || value.Resets > now);
+        string reset = !hasReading ? "用量待更新" : value.Resets is { } at ? Countdown(at, now) : "重置时间未知";
+        if (Value != value || HasReading != hasReading)
         {
             Value = value;
-            Changed(nameof(Label));
-            Changed(nameof(Percent));
-            Changed(nameof(ColorKey));
-            Changed(nameof(Tip));
+            HasReading = hasReading;
+            Reset = reset;
+            Changed(string.Empty);
         }
-
-        Changed(nameof(Reset));
+        else if (Reset != reset)
+        {
+            Reset = reset;
+            Changed(nameof(Reset));
+        }
     }
 }
 
@@ -202,11 +243,15 @@ public sealed class AccountModel : Observable
     public bool HasQuotaDetail => QuotaDetail.Length > 0;
     public string SessionDetail => Value.App != "dsh" ? "" : snapshot.Cached ? "会话缓存" + (snapshot.Observed is { } at ? " · " + SessionModel.Relative(at) : "") + " · " + snapshot.Detail : snapshot.Detail;
     public bool HasSessionDetail => SessionDetail.Length > 0;
-    // As on macOS, the divider only separates in-progress rows from finished ones.
     public bool HasDivider => Active.Count > 0 && Recent.Count > 0;
     public bool HasEmpty => Empty.Length > 0;
+    public bool ShowQuota => !Missing;
+    public bool ShowQuotaDivider => ShowQuota && (Active.Count > 0 || Recent.Count > 0)
+        && (Quotas.Count > 0 || HasQuotaDetail || HasWallets || HasApiBalance);
     public string Cache => quota?.Cached == true ? "缓存 · " + SessionModel.Relative(quota.Observed) : "";
-    public string QuotaTip => quota?.Detail ?? "";
+    public string QuotaTip => quota?.Cached == true && IsNative
+        ? $"缓存于 {quota.Observed.ToLocalTime():yyyy-MM-dd HH:mm:ss zzz}\n{quota.Detail}".TrimEnd()
+        : quota?.Detail ?? "";
 
     public bool Busy
     {
@@ -270,7 +315,8 @@ public sealed class AccountModel : Observable
         }
         else
             snapshot = next;
-        if (quota != q)
+        bool quotaChanged = quota != q;
+        if (quotaChanged)
         {
             quota = q;
             Changed(nameof(Cache));
@@ -279,14 +325,21 @@ public sealed class AccountModel : Observable
         }
 
         var rows = new List<QuotaRowModel>();
+        if (Value.App == "claude" && q is { Cached: true, Windows.Count: > 0 } && !q.Windows.Any(w => w.Name == "5h"))
+        {
+            var placeholder = Quotas.FirstOrDefault(r => r.Placeholder) ?? new QuotaRowModel { Placeholder = true };
+            placeholder.Update(new("5h", 0, null));
+            rows.Add(placeholder);
+        }
         foreach (var window in q?.Windows ?? [])
         {
-            var row = Quotas.FirstOrDefault(r => r.Label == window.Name) ?? new QuotaRowModel();
+            var row = Quotas.FirstOrDefault(r => !r.Placeholder && r.Value.Name == window.Name) ?? new QuotaRowModel();
             row.Update(window);
             rows.Add(row);
         }
 
         Merge(Quotas, rows);
+        if (quotaChanged) Changed(nameof(Quotas));
         Merge(Wallets, (q?.Balances ?? []).Select(w => Wallets.FirstOrDefault(r => r.Value == w) ?? new WalletRowModel(w)));
         Merge(ApiWallets, (q?.ApiBalance?.Balances ?? []).Select(w => ApiWallets.FirstOrDefault(r => r.Value == w) ?? new WalletRowModel(w)));
         Changed(nameof(HasWallets));
@@ -316,6 +369,8 @@ public sealed class AccountModel : Observable
         Changed(nameof(QuotaDetail));
         Changed(nameof(HasQuotaDetail));
         Changed(nameof(HasDivider));
+        Changed(nameof(ShowQuota));
+        Changed(nameof(ShowQuotaDivider));
         Changed(nameof(HasEmpty));
         Changed(nameof(HasMore));
         Changed(nameof(MoreLabel));

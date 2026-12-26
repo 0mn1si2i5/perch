@@ -36,6 +36,8 @@ static class Program
             using var theme = new ThemeManager(() => model.PetEnabled ? model.Store.Preferences.PetCharacter : null, null);
             DshEditorTests.Run(root);
             AccountLayoutTests.Run(root);
+            WaitingReaderTests.Run(root);
+            WaitingPanelTests.Run(root);
             var systemTheme = theme.Name;
             var pet = new PetWindow(store, () => { }, () => { });
             try

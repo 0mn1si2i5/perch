@@ -87,19 +87,47 @@ struct SessionRow: Identifiable {
     }
     var tint: Color {
         switch status {
-        case .running, .waiting: return .accentColor
-        case .completed: return ReadableStatusColor.green
-        case .failed: return ReadableStatusColor.amber
-        default: return .primary
+        case .running: return .accentColor
+        case .waiting: return ReadableStatusColor.amber
+        case .failed: return ReadableStatusColor.red
+        default: return .secondary
         }
     }
 
     private static let relative: RelativeDateTimeFormatter = {
         let formatter = RelativeDateTimeFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
-        formatter.unitsStyle = .short
+        formatter.unitsStyle = .abbreviated
         return formatter
     }()
+}
+
+/// Align the status column and let conversation titles wrap without covering it.
+struct SessionSummary: View {
+    let row: SessionRow
+
+    var body: some View {
+        let attention = row.status == .waiting || row.status == .failed
+        HStack(spacing: 6) {
+            Image(systemName: row.icon).foregroundStyle(row.tint)
+                .frame(width: 16, height: 20).accessibilityHidden(true)
+            Text(verbatim: row.title).lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .fontWeight(attention ? .medium : .regular)
+                .foregroundStyle(row.status == .completed ? Color.secondary : Color.primary)
+            if row.isClaudeCode {
+                Text("Code").font(.caption).foregroundStyle(.secondary).fixedSize()
+            }
+            Spacer(minLength: 2)
+            VStack(alignment: .trailing, spacing: 0) {
+                Text(verbatim: row.statusLabel)
+                    .font(.caption).fontWeight(attention ? .semibold : .regular)
+                    .foregroundStyle(attention ? row.tint : Color.secondary)
+                Text(verbatim: row.age).font(.caption).foregroundStyle(.secondary)
+            }.fixedSize()
+        }
+        .font(.callout)
+    }
 }
 
 struct SessionRowView: View {
@@ -109,32 +137,16 @@ struct SessionRowView: View {
     @State private var targeted = false
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: row.icon).foregroundStyle(row.tint)
-                .frame(width: 14, height: 20)
-            Text(row.title).lineLimit(1).foregroundStyle(.primary)
-            if row.isClaudeCode {
-                Text("Code").font(.system(size: 9)).foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 4)
-            Text(row.age).font(.system(size: 10)).foregroundStyle(.secondary).fixedSize()
-            Text(row.statusLabel).font(.system(size: 10)).foregroundStyle(.primary).fixedSize()
-        }
-        .font(.system(size: 12))
-        .padding(.vertical, 1)
+        SessionSummary(row: row)
+        .padding(.horizontal, 3)
+        .padding(.vertical, 2)
         .contentShape(Rectangle())
-        .onTapGesture { perch.open(row, in: account) }
+        .modifier(PanelRow { perch.open(row, in: account) })
+        .accessibilityHint("打开会话所在的客户端")
         .draggable(PanelDrag.session(row.id, accountID: account.id)) { DragChip(title: row.title) }
-        .focusable()
-        .focusEffectDisabled()
-        .onKeyPress(.return) { perch.open(row, in: account); return .handled }
-        .onKeyPress(.space) { perch.open(row, in: account); return .handled }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction { perch.open(row, in: account) }
-        .help(row.isClaudeCode
+        .help(row.title + "\n" + (row.isClaudeCode
               ? "本机 Claude Code 历史；点击调出默认 Claude 客户端，目前不支持可靠直达此 Code 会话。拖动整行排序。"
-              : "点击调出所属客户端；拖动整行排序（同一账号、同一状态分区）。")
+              : "点击调出所属客户端；拖动整行排序（同一账号、同一状态分区）。"))
         .overlay(alignment: .top) {
             if targeted { Capsule().fill(Color.accentColor).frame(height: 2).offset(y: -2) }
         }

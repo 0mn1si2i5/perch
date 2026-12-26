@@ -17,9 +17,12 @@ struct AccountCard: View {
             || perch.refreshingQuotas.contains(account.id)
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Text(perch.title(for: account)).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                Text(perch.title(for: account)).font(.headline).lineLimit(1)
+                    .truncationMode(.middle).help(account.name)
+                    .accessibilityAddTraits(.isHeader)
                 if running {
-                    Circle().fill(ReadableStatusColor.green).frame(width: 6, height: 6).help("客户端运行中")
+                    Circle().fill(ReadableStatusColor.green).frame(width: 6, height: 6)
+                        .accessibilityLabel("客户端运行中").help("客户端运行中")
                 }
                 Spacer(minLength: 4)
                 if !missing, let quota = perch.quotas[account.id] {
@@ -32,9 +35,10 @@ struct AccountCard: View {
                 if !missing, account.app.hasQuota || perch.supportsProviderUsage(account) {
                     Button { perch.refreshQuota(account) } label: {
                         Image(systemName: "arrow.clockwise")
+                            .frame(width: 22, height: 22).contentShape(Rectangle())
                             .opacity(perch.refreshingQuotas.contains(account.id) ? 0.4 : 1)
                     }
-                    .buttonStyle(.plain).font(.system(size: 10)).foregroundStyle(.secondary)
+                    .buttonStyle(.plain).font(.callout).foregroundStyle(.secondary)
                     .disabled(perch.refreshingQuotas.contains(account.id))
                     .help(perch.refreshingQuotas.contains(account.id) ? "正在同步额度…"
                           : account.app == .antigravity ? "运行一次 agy 查询额度" : "立即同步额度")
@@ -50,6 +54,8 @@ struct AccountCard: View {
                     else if account.localProvider == nil { Button("配置") { perch.relocate(account) }.controlSize(.small) }
                 } else {
                     Button(launchLabel(running: running)) { perch.launch(account) }.controlSize(.small)
+                        .fixedSize()
+                        .accessibilityLabel("\(launchLabel(running: running)) \(account.name)")
                         .disabled(perch.dshBusy.contains(account.id))
                 }
             }
@@ -71,29 +77,34 @@ struct AccountCard: View {
             }
             if missing {
                 Text(account.dshWeb != nil ? "数据目录不存在；请检查配置，打开网页时会创建受管目录。" : account.localProvider == nil ? "数据目录不存在" : "数据目录不存在，删除后重新扫描添加")
-                    .font(.system(size: 11)).foregroundStyle(.orange)
-            } else if rows.isEmpty, account.app != .geminiApp {
-                Text(perch.emptyText(for: account)).font(.system(size: 11)).foregroundStyle(.secondary)
+                    .font(.subheadline).foregroundStyle(ReadableStatusColor.amber)
+            } else if rows.isEmpty, account.app != .geminiApp, account.dshWeb == nil {
+                Text(perch.emptyText(for: account)).font(.subheadline).foregroundStyle(.secondary)
             }
             let active = rows.filter(\.isActive)
             let finished = rows.filter { !$0.isActive }
-            // In-progress conversations always show, above a divider; finished ones fold to 3.
-            ForEach(active) { row in
-                SessionRowView(perch: perch, account: account, row: row)
-            }
-            if !active.isEmpty && !finished.isEmpty {
-                Divider()
-            }
-            ForEach(finished.prefix(expanded ? 15 : 3)) { row in
-                SessionRowView(perch: perch, account: account, row: row)
+            // Active conversations stay visible. Only history folds.
+            if !rows.isEmpty {
+                if !missing, perch.quotas[account.id] != nil || perch.providerUsage[account.id] != nil {
+                    Divider().opacity(0.65)
+                }
+                VStack(spacing: 2) {
+                    ForEach(active) { row in
+                        SessionRowView(perch: perch, account: account, row: row)
+                    }
+                    ForEach(finished.prefix(expanded ? 15 : 3)) { row in
+                        SessionRowView(perch: perch, account: account, row: row)
+                    }
+                }
             }
             if finished.count > 3 {
                 Button(expanded ? "收起" : "更多") { expanded.toggle() }
-                    .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(.secondary)
+                    .buttonStyle(.plain).font(.subheadline).foregroundStyle(.secondary)
+                    .accessibilityValue(expanded ? "已展开" : "已收起")
             }
         }
-        .padding(10)
-        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
+        .padding(.horizontal, 4)
+        .padding(.bottom, 4)
         .overlay(alignment: .top) {
             // Where a dragged account will land: just above this card.
             if targeted { Capsule().fill(Color.accentColor).frame(height: 2).offset(y: -5) }
@@ -125,8 +136,7 @@ struct AccountCard: View {
 
     private var dshDetails: some View {
         VStack(alignment: .leading, spacing: 6) {
-            let snapshot = perch.dshSnapshots[account.id]
-            Text(snapshot?.detail ?? "打开网页启动或恢复连接。")
+            Text(perch.emptyText(for: account))
                 .font(.system(size: 10)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if let error = perch.dshErrors[account.id] {
@@ -136,7 +146,7 @@ struct AccountCard: View {
             HStack {
                 Button("配置与重连…") { configuringDsh = true }
                 if account.localProvider != nil { Button("原客户端") { perch.openDshOriginalClient(account) } }
-            }.controlSize(.small)
+            }.controlSize(.small).buttonStyle(.borderless)
             if let balances = perch.dshBalances[account.id] {
                 DisclosureGroup("官方钱包") {
                     balance(usage: balances.official, error: balances.officialError)

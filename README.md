@@ -6,8 +6,8 @@
 
 | 平台 | 最新版本 | 系统要求 |
 | --- | --- | --- |
-| macOS | [1.2.0](https://github.com/0mn1si2i5/perch/releases/tag/macos-v1.2.0) | macOS 14 及以上，Apple Silicon / Intel |
-| Windows | [0.3.0 预览版](https://github.com/0mn1si2i5/perch/releases/tag/windows-v0.3.0) | Windows 10（19041）及以上，x64 |
+| macOS | [1.3.0](https://github.com/0mn1si2i5/perch/releases/tag/macos-v1.3.0) | macOS 14 及以上，Apple Silicon / Intel |
+| Windows | [0.4.0 预览版](https://github.com/0mn1si2i5/perch/releases/tag/windows-v0.4.0) | Windows 10（19041）及以上，x64 |
 
 <p align="center">
   <img src="docs/images/perch-overview.png" alt="Perch macOS 面板示意：账号、会话、额度与可选桌宠" width="100%">
@@ -19,7 +19,7 @@
 
 | 多账号集中管理 | 任务与会话 | 额度与重置时间 |
 | --- | --- | --- |
-| 按 Codex / Claude 分组，一键启动或调出对应账号的客户端，每个账号的登录和数据互不干扰。 | 查看正在运行的任务和最近的会话；分组、账号和会话都能拖动排序。 | 显示 5 小时和每周额度的已用比例与重置时间，可手动刷新或定期同步；查不到时显示上次的数据并注明时间。 |
+| 按 Codex / Claude 分组，一键启动或调出对应账号的客户端，每个账号的登录和数据互不干扰。 | 从「待回应」直接找出等你输入的会话。分组、账号和会话都能拖动排序。 | 并排显示 5 小时和每周剩余额度及重置时间。可手动刷新或定期同步，过期读数自动隐藏。 |
 
 **macOS 供应商管理**：可引用本机 Gemini CLI、Antigravity CLI、DeepSeek Harness 和 Gemini 应用。Antigravity 额度来自 Gemini 应用内的 Antigravity；Antigravity CLI 卡片只在手动刷新时运行一次 agy。DeepSeek 显示账户余额。通过新建页主动扫描、逐项添加本机入口。之前开发版里的自定义客户端和 API 供应商已删除，旧账号会移到备份文件。使用方式见[供应商说明](docs/macos/providers.md)。Windows 尚未接入 Gemini CLI、Antigravity CLI 和 Gemini 应用，dsh 支持见下一段。
 

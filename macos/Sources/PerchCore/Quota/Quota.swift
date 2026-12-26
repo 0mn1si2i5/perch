@@ -19,7 +19,7 @@ public struct QuotaWindow: Equatable {
     /// Named by length: Codex reports the weekly window as `primary` on plans that have only that one.
     public var label: String { pool.map { $0 + " " + duration } ?? duration }
 
-    private var duration: String {
+    public var duration: String {
         switch minutes {
         case 300: return "5h"
         case 10080: return "周"

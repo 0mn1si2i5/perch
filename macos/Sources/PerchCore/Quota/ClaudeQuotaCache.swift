@@ -13,11 +13,12 @@ public enum ClaudeQuotaCache {
     /// History samples carry the organization they were fetched for. `organization` keeps only that
     /// organization's samples; without it, samples of organizations known to belong to other accounts are skipped.
     public static func latest(dataDir: URL, organization: String? = nil, excluding: Set<String> = [],
-                              now: Date = Date()) -> CachedQuota? {
+                              after: Date = .distantPast, now: Date = Date()) -> CachedQuota? {
         let candidates = [history(dataDir.appendingPathComponent("plan-usage-history.json"), organization: organization,
                                   excluding: excluding, now: now),
                           events(dataDir.appendingPathComponent("IndexedDB/https_claude.ai_0.indexeddb.blob"), now: now)]
-        return combining(candidates.compactMap { $0 })
+        // Filter before combining: a reset date can come from an older event.
+        return combining(candidates.compactMap { $0 }.filter { $0.observedAt > after })
     }
 
     /// History samples omit resets. Retain an event's reset when the newest observation falls inside

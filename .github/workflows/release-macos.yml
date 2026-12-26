@@ -44,7 +44,10 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$version"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")" = "$version"
           for binary in "$app/Contents/MacOS/Perch" "$app/Contents/Resources/MediaRemoteAdapter.framework/MediaRemoteAdapter"; do
-            lipo "$binary" -verify_arch arm64 x86_64
+            archs="$(lipo -archs "$binary")"
+            for cpu in arm64 x86_64; do
+              [[ " $archs " == *" $cpu "* ]] || { echo "Missing $cpu in $binary"; exit 1; }
+            done
           done
           mkdir "$fixture/home"
           env -i HOME="$fixture/home" PATH=/usr/bin:/bin "$app/Contents/MacOS/Perch" --verify-bundle-resources
@@ -61,6 +64,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="$(cat macos/VERSION)"
+          # Paired releases may already have a verified package staged.
+          if gh release view "$GITHUB_REF_NAME" --json tagName >/dev/null 2>&1; then
+            echo "Keeping the existing release for $GITHUB_REF_NAME."
+            exit 0
+          fi
           gh release create "$GITHUB_REF_NAME" \
             "macos/dist.noindex/releases/Perch-$version-universal.dmg" \
             "macos/dist.noindex/releases/Perch-$version-universal.zip" \

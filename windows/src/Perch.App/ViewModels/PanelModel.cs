@@ -717,7 +717,7 @@ public sealed partial class PanelModel : Observable, IDisposable
         {
             if (!accounts.TryGetValue(a.Id, out var vm))
                 accounts[a.Id] = vm = new AccountModel(this, a);
-            vm.Update(snapshots.GetValueOrDefault(a.Id) ?? new Snapshot(false, [], "", 0), Demo ? demoQuotas.GetValueOrDefault(a.Id) : Quotas.Get(a.Id));
+            vm.Update(snapshots.GetValueOrDefault(a.Id) ?? new Snapshot(false, [], "", 0), Demo ? demoQuotas.GetValueOrDefault(a.Id) : Quotas.Get(a));
         }
 
         var ordered = new List<GroupModel>();
@@ -732,6 +732,7 @@ public sealed partial class PanelModel : Observable, IDisposable
         }
 
         Merge(Groups, ordered);
+        MergeWaitingSessions();
         var discoveries = new List<DiscoveredModel>();
         foreach (var client in Clients.Installed.Where(c => Clients.Processes.Any(p => Store.SamePath(p.Executable, c.Executable) && Clients.Matches(p.CommandLine, new Account { Default = true, ProfilePath = c.DefaultProfile })) && !Store.Accounts.Any(a => a.App == c.App && a.Default) && !Store.Preferences.DismissedDefaults.Contains(c.App)))
         {

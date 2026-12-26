@@ -7,6 +7,7 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Perch.Windows;
 
 internal static class AccountLayoutTests
@@ -21,6 +22,35 @@ internal static class AccountLayoutTests
         }
     }
     static void Check(bool value, string message) { if (!value) throw new Exception(message); }
+    private static void CheckQuotaCard(Window host, PanelModel model, string root)
+    {
+        var account = new AccountModel(model, new Account { App = "claude", Name = "测试账号", ProfilePath = root });
+        var now = DateTimeOffset.UtcNow;
+        var snapshot = new Snapshot(true, [], "", 0);
+        var week = new QuotaWindow("周", 36, now.AddDays(3));
+        account.Update(snapshot, new([week], now, "本地历史", true));
+        Check(account.Quotas.Count == 2 && account.Quotas[0].Percent == "暂无数据" && !account.Quotas[0].HasReading,
+            "A weekly-only Claude cache leaves the first slot unmeasured");
+        var card = new AccountCard { DataContext = account, Width = 308 };
+        host.Content = card;
+        host.UpdateLayout();
+        var left = Find<TextBlock>(card).Single(t => t.Text == "5 小时").TranslatePoint(new Point(), card);
+        var right = Find<TextBlock>(card).Single(t => t.Text == "每周").TranslatePoint(new Point(), card);
+        Check(right.X - left.X > 100 && Math.Abs(left.Y - right.Y) < 1, "Period headers share a row in a narrow card");
+        account.Update(snapshot, new([new("5h", 72, DateTimeOffset.UtcNow.AddMilliseconds(500)), week], now, "实时额度"));
+        host.UpdateLayout();
+        var amount = Find<TextBlock>(card).Single(t => t.Text == "剩余 28%");
+        var cell = Find<StackPanel>(card).Single(p => p.ToolTip is string tip && tip.Contains("已用 72%"));
+        var frame = new DispatcherFrame();
+        var timeout = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        timeout.Tick += (_, _) => { timeout.Stop(); frame.Continue = false; };
+        timeout.Start();
+        Dispatcher.PushFrame(frame);
+        host.UpdateLayout();
+        Check(amount.Text == "已重置" && cell.ToolTip == null && account.Quotas[1].Percent == "剩余 64%",
+            "The open panel expires just the affected period without a new snapshot");
+    }
+
     public static void Run(string root)
     {
         using var model = new PanelModel(new Store(Path.Combine(root, "layout")), true);
@@ -102,8 +132,37 @@ internal static class AccountLayoutTests
             Check(account.ApiBalanceSummary.Contains("缓存") && account.QuotaDetail == "查询失败" && expander.IsExpanded, "Refresh preserves expansion and exposes stale/error status");
             account.Update(new(true, [], "dsh 本机 Web", 0, now), new([], now, "查询失败", ApiBalance: new([], null, "网络查询失败")));
             Check(account.ApiBalanceSummary == "暂不可用", "Missing balance must never appear as zero");
+            QuotaClockTests.CheckQuotaClock();
+            CheckQuotaCard(host, model, root);
         }
         finally { host.Close(); }
         Console.WriteLine("PASS: actual WPF input alignment, segment hover/icons, install label, balance disclosure and cache/error states");
+    }
+}
+
+// Keep the clock checks independent of WPF so they also run on the build host.
+internal static class QuotaClockTests
+{
+    static void Check(bool value, string message) { if (!value) throw new Exception(message); }
+    public static void CheckQuotaClock()
+    {
+        var now = DateTimeOffset.UnixEpoch;
+        var row = new QuotaRowModel();
+        var value = new QuotaWindow("5h", 72, now.AddMinutes(65));
+        row.Update(value, now);
+        Check(row.Label == "5 小时" && row.Percent == "剩余 28%" && row.Fraction == 0.28
+            && row.Reset == "1小时5分后重置" && row.Tip!.Contains("已用 72%"), "Show remaining allowance and precise reset");
+        row.Update(value, now.AddMinutes(65).AddTicks(-1));
+        Check(row.HasReading && row.Reset == "不到1分钟后重置", "Keep the reading through the last tick");
+        row.Update(value, now.AddMinutes(65));
+        Check(!row.HasReading && row.Percent == "已重置" && row.Fraction == 0 && row.Tip == null
+            && row.Reset == "用量待更新", "At reset, discard the old bar, percentage and tooltip together");
+        row.Update(new("周", 99.8, now.AddDays(1)), now);
+        Check(row.Label == "每周" && row.Percent == "剩余 <1%" && row.ColorKey == "Red" && row.Reset.StartsWith("周"),
+            "Weekly allowance uses a weekday and does not round down to zero");
+        row.Update(new("其他周期", 0.3, null), now);
+        Check(row.Percent == "剩余 >99%" && row.Reset == "重置时间未知", "Unknown reset is not an expired reading");
+        row.Update(new("其他周期", 0.3, now.AddSeconds(-1)), now);
+        Check(!row.HasReading && row.Tip == null, "Unknown periods also expire");
     }
 }

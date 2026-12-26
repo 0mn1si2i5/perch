@@ -112,6 +112,10 @@ final class ClaudeQuotaCacheTests: XCTestCase {
         XCTAssertEqual(combined.windows.count, 1)
         XCTAssertEqual(combined.windows[0].usedPercent, 94)
         XCTAssertEqual(combined.windows[0].resetsAt, now.addingTimeInterval(7200))
+        let switched = try XCTUnwrap(ClaudeQuotaCache.latest(dataDir: dir, after: observed.addingTimeInterval(-1), now: now))
+        XCTAssertEqual(switched.windows.first?.usedPercent, 94)
+        XCTAssertNil(switched.windows.first?.resetsAt, "A reset recorded before switching logins is not portable")
+        XCTAssertNil(ClaudeQuotaCache.latest(dataDir: dir, after: observed, now: now))
     }
 
     func testResetFromPreviousCycleCannotBeAttachedToNewUsage() throws {

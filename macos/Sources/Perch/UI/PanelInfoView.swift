@@ -9,8 +9,8 @@ struct PanelInfoView: View {
                 Text("点账号或会话调出客户端，右键查看更多操作。分组可收起；分组、账号可拖动排序。会话整行可拖动，仅限同一账号、同一状态分区。")
             }
             item("额度", symbol: "gauge.with.dots.needle.50percent") {
-                Text("Codex 与 Claude 的百分比为已用额度，悬停查看剩余。打开面板会同步，也可手动刷新。")
-                Text("同步失败时保留缓存；标记表示记录时间，悬停警示查看原因。")
+                Text("进度条和百分比显示剩余额度。指向一行可查看已用比例和重置时间。")
+                Text("同步失败时会保留上次记录。指向缓存标记可查看时间和原因。")
                     .foregroundStyle(.secondary)
             }
             item("供应商入口", symbol: "point.3.connected.trianglepath.dotted") {

@@ -1,45 +1,98 @@
 import SwiftUI
 import PerchCore
 
-/// Numeric quota windows stay on separate lines within the narrow account card.
+extension QuotaFormat {
+    static func percent(_ value: Double) -> String {
+        if value > 0 && value < 1 { return "<1%" }
+        if value > 99 && value < 100 { return ">99%" }
+        return "\(Int(value.rounded(.toNearestOrEven)))%"
+    }
+}
+
+/// Tick only while a countdown is visible. In particular, don't leave last
+/// period's percentage on screen until a coarse periodic timer catches up.
+struct QuotaSchedule: TimelineSchedule {
+    let resets: [Date]
+
+    func entries(from startDate: Date, mode: Mode) -> some Sequence<Date> {
+        sequence(first: startDate) { date in
+            guard let next = resets.lazy.filter({ $0 > date }).min() else {
+                // On macOS, TimelineView can skip the final entry if there is no
+                // following date. Keep the last reset drawable without polling.
+                return date < .distantFuture && resets.contains(date) ? .distantFuture : nil
+            }
+            // Long waits show a fixed weekday until the final 24 hours.
+            if next.timeIntervalSince(date) >= 86400 { return next.addingTimeInterval(-86399) }
+            return min(next, date.addingTimeInterval(30))
+        }
+    }
+}
+
 struct QuotaRowView: View {
     let quota: QuotaDisplay
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 30)) { context in
-            VStack(alignment: .leading, spacing: 3) {
-                switch quota.value {
-                case .windows(let windows)?:
-                    if quota.isClaude, quota.cached, !windows.contains(where: { $0.minutes == 300 }) {
-                        HStack(spacing: 6) {
-                            Text("5h").frame(minWidth: 20, alignment: .leading)
-                            Text("待更新")
-                            Spacer(minLength: 4)
-                            Text("暂无最新用量")
+        Group {
+            switch quota.value {
+            case .windows(let windows)? where windows.isEmpty:
+                Text("暂无数据").foregroundStyle(.secondary)
+            case .windows(let windows)?:
+                let cells = QuotaCell.cells(windows, for: quota)
+                let layout = GridItem(.flexible(minimum: 0), spacing: 18, alignment: .topLeading)
+                let resets = windows.compactMap(\.resetsAt)
+                TimelineView(QuotaSchedule(resets: resets)) { context in
+                    LazyVGrid(columns: [layout, layout], spacing: 8) {
+                        ForEach(Array(cells.enumerated()), id: \.offset) { _, cell in
+                            QuotaWindowView(cell: cell, now: context.date)
                         }
-                        .foregroundStyle(.secondary)
-                        .help("本地旧记录无法确认当前 5 小时用量。点击账号旁的刷新按钮同步；查询失败原因可在缓存警示中查看。")
                     }
-                    ForEach(Array(windows.enumerated()), id: \.offset) {
-                        QuotaWindowView(window: $0.element, now: context.date)
-                    }
-                case .unlimited(let why)?:
-                    Text("不限").help(why)
-                case .signedOut?:
-                    Text("未登录").foregroundStyle(.orange)
-                case .noData?:
-                    Text("没有返回额度").foregroundStyle(.secondary)
-                case nil where quota.isClaude:
-                    Text(quota.liveFailed ? "暂无数据" : "查询中…").foregroundStyle(.secondary).help(quota.liveFailure ?? "正在查询 Claude 额度")
-                case nil:
-                    Text(quota.liveFailed ? "暂无数据" : "查询中…").foregroundStyle(.secondary)
                 }
+                .id(resets)
+            case .unlimited(let why)?:
+                Text("不限").help(why)
+            case .signedOut?:
+                Text("未登录").foregroundStyle(ReadableStatusColor.amber)
+            case .noData?:
+                Text("没有返回额度").foregroundStyle(.secondary)
+            case nil:
+                Text(quota.liveFailed ? "暂无数据" : "查询中…")
+                    .foregroundStyle(.secondary)
+                    .help(quota.liveFailure ?? "正在查询额度")
             }
-            .font(.system(size: 11))
-            .fixedSize(horizontal: false, vertical: true)
         }
+        .font(.subheadline)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct QuotaCell {
+    let title: String
+    let window: QuotaWindow?
+
+    /// Claude's local history may only include the week. Reserve its 5-hour
+    /// slot without treating the absence of a reading as a zero allowance.
+    static func cells(_ windows: [QuotaWindow], for quota: QuotaDisplay) -> [Self] {
+        var cells: [Self] = []
+        if quota.isClaude, quota.cached, !windows.contains(where: { $0.minutes == 300 }) {
+            cells.append(Self(title: "5 小时", window: nil))
+        }
+        for window in windows {
+            let period = switch window.minutes {
+            case 300: "5 小时"
+            case 1440: "每天"
+            case 10080: "每周"
+            default: window.duration
+            }
+            let title = window.pool.map { $0 + " · " + (window.minutes == 300 ? "5h" : period) } ?? period
+            cells.append(Self(title: title, window: window))
+        }
+        return cells
     }
 
+    func remaining(at now: Date) -> Double? {
+        guard let window, !window.hasReset(now: now) else { return nil }
+        return 100 - window.usedPercent
+    }
 }
 
 /// Cache age belongs to the account header, separate from each window's reset time.
@@ -47,17 +100,21 @@ struct QuotaFreshnessView: View {
     let quota: QuotaDisplay
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 30)) { context in
+        Group {
             if quota.cached, let observed = quota.observedAt {
-                HStack(spacing: 3) {
-                    Text("缓存 · \(QuotaFormat.age(observed, now: context.date))")
-                    if quota.liveFailed { Image(systemName: "exclamationmark.triangle") }
+                TimelineView(.periodic(from: .now, by: 30)) { context in
+                    HStack(spacing: 3) {
+                        Text("缓存 \(QuotaFormat.age(observed, now: context.date))")
+                        if quota.liveFailed {
+                            Image(systemName: "exclamationmark.triangle").foregroundStyle(ReadableStatusColor.amber)
+                                .accessibilityLabel("查询失败")
+                        }
+                    }
+                    .help("缓存于 " + QuotaFormat.resetTimestamp(observed)
+                        + (quota.liveFailure.map { "\n" + $0 } ?? ""))
                 }
-                    .help("额度记录时间：\(QuotaFormat.resetTimestamp(observed))。"
-                          + (quota.liveFailed ? "保留最近的额度记录。" : "正在查询实时额度。")
-                          + (quota.liveFailure.map { "实时查询失败：\($0)" } ?? ""))
             } else if let failure = quota.liveFailure {
-                Text("查询失败").help(failure)
+                Text("查询失败").foregroundStyle(ReadableStatusColor.amber).help(failure)
             }
         }
         .font(.system(size: 10))
@@ -66,37 +123,66 @@ struct QuotaFreshnessView: View {
     }
 }
 
-struct QuotaWindowView: View {
-    let window: QuotaWindow
+private struct AllowanceMeter: View {
+    let remaining: Double
+
+    var body: some View {
+        Capsule().fill(Color.primary.opacity(0.09))
+            .overlay(alignment: .leading) {
+                GeometryReader { frame in
+                    Capsule().fill(remaining <= 10 ? ReadableStatusColor.red : Color.primary.opacity(0.53))
+                        .frame(width: frame.size.width * remaining / 100)
+                }
+            }
+            .frame(height: 3)
+            .accessibilityHidden(true)
+    }
+}
+
+private struct QuotaWindowView: View {
+    let cell: QuotaCell
     let now: Date
 
     var body: some View {
-        // A cached window that has already reset says nothing about current use.
-        let reset = window.hasReset(now: now)
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text(window.label).foregroundStyle(.secondary).frame(minWidth: 20, alignment: .leading)
-            Text(reset ? "已重置" : "\(Int(window.usedPercent.rounded()))%")
-                .monospacedDigit()
-                .foregroundStyle(reset ? Color.secondary : tint(window.usedPercent))
-                .fixedSize()
-            Spacer(minLength: 4)
-            if !reset, let resetsAt = window.resetsAt {
-                Text(QuotaFormat.resetCountdown(resetsAt, now: now))
+        let remaining = cell.remaining(at: now)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(verbatim: cell.title)
                     .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.trailing)
-                    .fixedSize()
-            } else if reset {
-                Text("待更新用量").foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if let remaining {
+                    Text("剩余 " + QuotaFormat.percent(remaining))
+                        .monospacedDigit().fontWeight(.medium)
+                        .foregroundStyle(remaining <= 10 ? ReadableStatusColor.red : Color.primary)
+                        .fixedSize()
+                } else {
+                    Text(cell.window == nil ? "暂无数据" : "已重置")
+                        .foregroundStyle(.secondary).fixedSize()
+                }
+            }
+            if let remaining {
+                AllowanceMeter(remaining: remaining)
+                Text(cell.window?.resetsAt.map { QuotaFormat.resetCountdown($0, now: now) } ?? "重置时间未知")
+                    .font(.caption).foregroundStyle(.secondary)
             } else {
-                Text("重置时间未记录").foregroundStyle(.secondary).fixedSize()
+                Text("用量待更新").font(.caption).foregroundStyle(.secondary)
+                    .padding(.top, 7)
             }
         }
-        .help((reset ? "旧周期用量已失效。" : "已用 \(Int(window.usedPercent.rounded()))%，剩余 \(Int((100 - window.usedPercent).rounded()))%。") + (window.resetsAt.map {
-            "\(window.label)窗口\(reset ? "已于" : "将于") \(QuotaFormat.resetTimestamp($0)) 重置"
-        } ?? "重置时间未记录"))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .help(details)
     }
 
-    private func tint(_ used: Double) -> Color {
-        used >= 90 ? ReadableStatusColor.red : used >= 70 ? ReadableStatusColor.amber : .primary
+    private var details: String {
+        guard let window = cell.window else {
+            return "本地旧记录无法确认当前 5 小时用量。点击账号旁的刷新按钮同步。"
+        }
+        let used = QuotaFormat.percent(window.usedPercent)
+        let left = QuotaFormat.percent(100 - window.usedPercent)
+        let usage = window.hasReset(now: now) ? "旧周期已失效" : "已用 \(used)，剩余 \(left)"
+        let time = window.resetsAt.map { "重置时间 " + QuotaFormat.resetTimestamp($0) }
+        return "\(cell.title) · \(usage)\n" + (time ?? "重置时间未知")
     }
 }

@@ -130,32 +130,50 @@ public static class Sessions
 
         using (history)
         {
-            return rows.Where(r => Guid.TryParse(r[0], out _)).Select(r =>
+            var result = new List<Session>();
+            foreach (var r in rows.Where(r => Guid.TryParse(r[0], out _)))
             {
-                var updated = DateTimeOffset.FromUnixTimeSeconds(long.TryParse(r[2], out var t) ? t : 0);
-                string raw = "", turnId = "";
-                bool waiting = false;
-                if (history != null)
+                try
                 {
-                    var turn = history.Rows("SELECT turn_id,status FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 1", r[0]).FirstOrDefault();
-                    raw = turn?[1] ?? "";
-                    turnId = turn?[0] ?? "";
-                    var tool = history.Rows("SELECT json_extract(item_json,'$.tool'),json_extract(item_json,'$.status') FROM thread_items WHERE thread_id=?1 AND item_type IN ('mcpToolCall','dynamicToolCall') AND turn_id=(SELECT turn_id FROM thread_turns WHERE thread_id=?1 ORDER BY rollout_ordinal DESC LIMIT 1) ORDER BY rollout_ordinal DESC LIMIT 1", r[0]).FirstOrDefault();
-                    waiting = tool?[0]?.Contains("request_user_input", StringComparison.Ordinal) == true && tool?[1] == "inProgress";
-                }
+                    var updated = DateTimeOffset.FromUnixTimeSeconds(long.TryParse(r[2], out var t) ? t : 0);
+                    string raw = "", turnId = "";
+                    bool waiting = false;
+                    if (history != null)
+                    {
+                        var turn = history.Rows("SELECT turn_id,status FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 1", r[0]).FirstOrDefault();
+                        raw = turn?[1] ?? "";
+                        turnId = turn?[0] ?? "";
+                        // Validate only the newest call. An older prompt may already be resolved.
+                        var tool = history.Rows("""
+                            SELECT json_extract(item_json,'$.tool'), json_extract(item_json,'$.status')
+                            FROM (
+                                SELECT item_json FROM thread_items
+                                WHERE thread_id=?1 AND item_type IN ('mcpToolCall','dynamicToolCall')
+                                AND turn_id=(SELECT turn_id FROM thread_turns WHERE thread_id=?1 ORDER BY rollout_ordinal DESC LIMIT 1)
+                                ORDER BY rollout_ordinal DESC LIMIT 1
+                            ) WHERE json_valid(item_json)
+                            """, r[0]).FirstOrDefault();
+                        waiting = tool?[0]?.Contains("request_user_input", StringComparison.Ordinal) == true && tool?[1] == "inProgress";
+                    }
 
-                if (r[4] is string rollout && File.Exists(rollout) && FileMemo.Get("rollout:" + rollout, [rollout], () => LastLifecycle(rollout)) is RolloutEvent last)
+                    if (r[4] is string rollout && File.Exists(rollout) && FileMemo.Get("rollout:" + rollout, [rollout], () => LastLifecycle(rollout)) is RolloutEvent last)
+                    {
+                        raw = last.Raw;
+                        if (last.TurnId != turnId)
+                            waiting = false;
+                        if (last.Time > updated)
+                            updated = last.Time;
+                    }
+
+                    var title = titles.GetValueOrDefault(r[0]!) ?? r[1] ?? "Codex 聊天";
+                    result.Add(new Session(r[0]!, title, Status(raw, running || r[5] == "exec", updated, waiting), updated, r[3] ?? "", r[4] ?? "", r[5] == "exec"));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException)
                 {
-                    raw = last.Raw;
-                    if (last.TurnId != turnId)
-                        waiting = false;
-                    if (last.Time > updated)
-                        updated = last.Time;
+                    // A missing rollout or invalid timestamp belongs to this thread only.
                 }
-
-                var title = titles.GetValueOrDefault(r[0]!) ?? r[1] ?? "Codex 聊天";
-                return new Session(r[0]!, title[..Math.Min(140, title.Length)], Status(raw, running || r[5] == "exec", updated, waiting), updated, r[3] ?? "", r[4] ?? "", r[5] == "exec");
-            }).ToList();
+            }
+            return result;
         }
     }
 
@@ -184,7 +202,7 @@ public static class Sessions
                     continue;
                 return new RolloutEvent(next, payload.Text("turn_id"), e.Time("timestamp"));
             }
-            catch (JsonException)
+            catch (Exception ex) when (ex is JsonException or ArgumentOutOfRangeException)
             {
             }
         }
@@ -259,11 +277,9 @@ public static class Sessions
                     raw = "interrupted";
                 result.Add(new(entry.Id, entry.Title, Status(raw, running, entry.Updated), entry.Updated, entry.Cwd, file));
             }
-            catch (IOException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or ArgumentOutOfRangeException)
             {
-            }
-            catch (JsonException)
-            {
+                // Skip just this metadata file and keep reading sibling sessions.
             }
         }
 
@@ -287,7 +303,7 @@ public static class Sessions
         var sessionId = id.StartsWith("local_", StringComparison.Ordinal) ? id[6..] : id;
         var shortId = sessionId.Length >= 8 ? sessionId[..8] : "";
         string? log = System.Text.RegularExpressions.Regex.IsMatch(shortId, "^[0-9a-fA-F]{8}$") ? Path.Combine(Path.GetDirectoryName(file)!, shortId, "audit.jsonl") : null;
-        return new ClaudeEntry(id, title[..Math.Min(title.Length, 140)], updated, e.Text("status"), e.Text("cwd"), log);
+        return new ClaudeEntry(id, title, updated, e.Text("status"), e.Text("cwd"), log);
     }
 
     private static string? AuditLifecycle(string log)

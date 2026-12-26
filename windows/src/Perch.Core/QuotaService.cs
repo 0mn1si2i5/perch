@@ -13,72 +13,144 @@ using System.Threading.Tasks;
 
 namespace Perch.Windows;
 
-public sealed class QuotaService(Clients clients, DshService? dsh = null)
+public sealed class QuotaService(Clients clients, DshService? dsh = null, Func<Account, Task<Quota>>? nativeQuery = null)
 {
-    private readonly Dictionary<string, Quota> cache = [];
-    private readonly Dictionary<string, DateTimeOffset> nextQuery = [];
-    private readonly Dictionary<string, DateTimeOffset> nextDshAutomaticQuery = [];
-    private readonly HashSet<string> busy = [];
-    public Quota? Get(string id) => cache.GetValueOrDefault(id);
-    public bool IsBusy(string id) => busy.Contains(id);
-    public void Clear(string id)
+    // A slot is one observed login, not just a directory. Replacing the object
+    // also revokes outstanding requests, even if the first owner signs back in.
+    private sealed record Login(string App, string Profile, string Home, bool ThirdParty, string Owner);
+    private readonly record struct Marker(string Path, long Length, DateTime Written);
+    private sealed class Slot(Login login, DateTimeOffset after)
     {
-        cache.Remove(id);
-        nextQuery.Remove(id);
-        nextDshAutomaticQuery.Remove(id);
+        public readonly Login Login = login;
+        public readonly DateTimeOffset After = after;
+        public Marker? FileMarker;
+        public Quota? Value;
+        public DateTimeOffset RetryAfter;
+        public DateTimeOffset DshAutomaticAfter;
+        public bool Busy;
     }
+
+    private readonly Dictionary<string, Slot> slots = [];
+
+    public Quota? Get(string id) { lock (slots) return slots.GetValueOrDefault(id)?.Value; }
+    public Quota? Get(Account account) { lock (slots) return Observe(account, display: true).Value; }
+    public bool IsBusy(string id) { lock (slots) return slots.GetValueOrDefault(id)?.Busy == true; }
+    public void Clear(string id) { lock (slots) slots.Remove(id); }
+
+    private static string Owner(Account account, Slot? display, out Marker? marker)
+    {
+        marker = null;
+        if (account.App is not ("codex" or "claude") || account.ThirdParty) return "";
+        var claude = account.App == "claude";
+        var root = claude ? account.ProfilePath : account.SessionRoot;
+        if (string.IsNullOrWhiteSpace(root)) return "";
+        try
+        {
+            // Display checks read only the local login marker. No decryption,
+            // history scan, subprocess or provider request is needed here.
+            var source = new FileInfo(Path.Combine(root, claude ? "config.json" : "auth.json"));
+            if (!source.Exists) return "";
+            // Reuse a stable parse on panel ticks only. Read recent writes even
+            // on coarse filesystems, and always re-read before/after a query.
+            if (DateTime.UtcNow - source.LastWriteTimeUtc > TimeSpan.FromSeconds(2))
+            {
+                marker = new(source.FullName, source.Length, source.LastWriteTimeUtc);
+                if (display != null && display.FileMarker == marker) return display.Login.Owner;
+            }
+            using var file = source.Open(FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var doc = JsonDocument.Parse(file);
+            var json = doc.RootElement;
+            return (claude ? json.Text("lastKnownAccountUuid") :
+                json.At("tokens").Text("account_id", json.Text("account_id"))).Trim();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+        {
+            marker = null;
+            return "";
+        }
+    }
+
+    private Slot Observe(Account account, bool display = false)
+    {
+        var slot = slots.GetValueOrDefault(account.Id);
+        var owner = Owner(account, display ? slot : null, out var marker);
+        var login = new Login(account.App, account.ProfilePath, account.SessionRoot, account.ThirdParty, owner);
+        if (slot == null || slot.Login != login)
+            slots[account.Id] = slot = new(login, slot == null ? DateTimeOffset.MinValue : DateTimeOffset.UtcNow);
+        slot.FileMarker = marker;
+        return slot;
+    }
+
+    // Do not let a removed/relocated account recreate or replace its successor.
+    private bool Current(Account account, Slot slot) =>
+        slots.GetValueOrDefault(account.Id) == slot && Observe(account) == slot;
 
     public async Task Refresh(Account account, bool manual = false)
     {
-        if (busy.Contains(account.Id) || nextQuery.GetValueOrDefault(account.Id) > DateTimeOffset.UtcNow)
-            return;
-        if (!manual && account.App == "dsh" && nextDshAutomaticQuery.GetValueOrDefault(account.Id) > DateTimeOffset.UtcNow)
-            return;
-        if (!manual && cache.TryGetValue(account.Id, out var recent) && !recent.Cached && DateTimeOffset.UtcNow - recent.Observed < (account.App == "dsh" ? TimeSpan.FromSeconds(30) : TimeSpan.FromMinutes(5)))
-            return;
-        busy.Add(account.Id);
-        if (account.App == "dsh") nextDshAutomaticQuery[account.Id] = DateTimeOffset.UtcNow.AddSeconds(30);
+        Slot slot;
+        lock (slots)
+        {
+            slot = Observe(account);
+            var now = DateTimeOffset.UtcNow;
+            if (slot.Busy || slot.RetryAfter > now) return;
+            if (!manual && account.App == "dsh" && slot.DshAutomaticAfter > now) return;
+            if (!manual && slot.Value is { Cached: false } recent &&
+                now - recent.Observed < (account.App == "dsh" ? TimeSpan.FromSeconds(30) : TimeSpan.FromMinutes(5)))
+                return;
+            slot.Busy = true;
+            if (account.App == "dsh") slot.DshAutomaticAfter = now.AddSeconds(30);
+        }
+
         try
         {
-            cache[account.Id] = account.App switch
+            var result = account.App switch
             {
+                "claude" when !account.ThirdParty && slot.Login.Owner.Length == 0 => throw new IOException("无法确认 Claude 当前账号。"),
+                "codex" or "claude" when nativeQuery != null => await nativeQuery(account),
                 "codex" => await Codex(account),
-                "claude" => await Claude(account),
+                "claude" => await Task.Run(() => Claude(account, slot)),
                 "dsh" when dsh != null => await dsh.Balance(account, manual),
                 _ => throw new IOException("这个客户端未提供额度查询。")
             };
+            lock (slots)
+                if (Current(account, slot)) slot.Value = result;
         }
         catch (Exception e)
         {
+            lock (slots)
+                if (!Current(account, slot)) return;
             var detail = e is OperationCanceledException ? "查询超时" : e is InvalidOperationException or IOException ? e.Message : "额度查询失败";
-            if (detail.Contains("429", StringComparison.Ordinal))
-                nextQuery[account.Id] = DateTimeOffset.UtcNow.AddMinutes(5);
             Quota? fallback = null;
             try
             {
-                // The rollout fallback walks every session folder recursively; keep it off the UI thread.
-                var root = account.App == "claude" ? clients.ClaudeRoot(account) : account.SessionRoot;
-                fallback = await Task.Run(() => account.App switch { "claude" => ClaudeHistory(root), "codex" => CodexRollout(root), _ => null });
+                if (slot.Login.Owner.Length != 0)
+                    fallback = await Task.Run(() => slot.Login.App == "claude"
+                        ? ClaudeHistory(slot.Login.Profile, slot.After)
+                        : CodexRollout(slot.Login.Home, slot.After));
             }
-            catch (Exception fallbackError) when (fallbackError is IOException or JsonException or UnauthorizedAccessException)
+            catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException or ArgumentOutOfRangeException)
             {
             }
 
-            var previous = cache.GetValueOrDefault(account.Id);
-            var best = previous != null && (fallback == null || previous.Observed > fallback.Observed) ? previous : fallback;
-            cache[account.Id] = best != null ? best with
+            lock (slots)
             {
-                Cached = true,
-                Detail = detail,
-                // A disconnected dsh cannot confirm which credential is currently active.
-                ApiBalance = account.App == "dsh" ? null : best.ApiBalance
+                if (!Current(account, slot)) return;
+                if (detail.Contains("429", StringComparison.Ordinal))
+                    slot.RetryAfter = DateTimeOffset.UtcNow.AddMinutes(5);
+                var previous = slot.Value;
+                var best = previous != null && (fallback == null || previous.Observed > fallback.Observed) ? previous : fallback;
+                slot.Value = best != null ? best with
+                {
+                    Cached = true,
+                    Detail = detail,
+                    // A disconnected dsh cannot confirm which credential is currently active.
+                    ApiBalance = account.App == "dsh" ? null : best.ApiBalance
+                } : new([], DateTimeOffset.UtcNow, detail);
             }
-
-            : new([], DateTimeOffset.UtcNow, detail);
         }
         finally
         {
-            busy.Remove(account.Id);
+            lock (slots) slot.Busy = false;
         }
     }
 
@@ -228,7 +300,7 @@ public sealed class QuotaService(Clients clients, DshService? dsh = null)
         return windows.OrderBy(w => w.Minutes).Select(w => w.Value).ToList();
     }
 
-    private static Quota? CodexRollout(string home)
+    private static Quota? CodexRollout(string home, DateTimeOffset after)
     {
         var root = Path.Combine(home, "sessions");
         if (!Directory.Exists(root))
@@ -242,9 +314,11 @@ public sealed class QuotaService(Clients clients, DshService? dsh = null)
                 {
                     using var doc = JsonDocument.Parse(line);
                     var e = doc.RootElement;
+                    var observed = e.Time("timestamp");
+                    if (observed <= after || observed > DateTimeOffset.UtcNow) continue;
                     var windows = ParseCodex(e.At("payload").At("rate_limits"));
                     if (windows.Count > 0)
-                        return new(windows, e.Time("timestamp"), "本地缓存", true);
+                        return new(windows, observed, "本地缓存", true);
                 }
                 catch (JsonException)
                 {
@@ -254,7 +328,9 @@ public sealed class QuotaService(Clients clients, DshService? dsh = null)
         return null;
     }
 
-    public static Quota? ClaudeHistory(string root)
+    public static Quota? ClaudeHistory(string root) => ClaudeHistory(root, DateTimeOffset.MinValue);
+
+    private static Quota? ClaudeHistory(string root, DateTimeOffset after)
     {
         var file = Path.Combine(root, "plan-usage-history.json");
         if (!File.Exists(file))
@@ -263,7 +339,7 @@ public sealed class QuotaService(Clients clients, DshService? dsh = null)
         var samples = doc.RootElement.At("samples");
         if (samples.ValueKind != JsonValueKind.Array)
             return null;
-        var sample = samples.EnumerateArray().OrderByDescending(e => e.Number("t")).FirstOrDefault();
+        var sample = LatestSample(samples, after);
         if (sample.ValueKind == JsonValueKind.Undefined)
             return null;
         var time = DateTimeOffset.FromUnixTimeMilliseconds((long)sample.Number("t"));
@@ -284,16 +360,32 @@ public sealed class QuotaService(Clients clients, DshService? dsh = null)
         return windows.Count > 0 ? new(windows, time, "本地历史", true) : null;
     }
 
-    private async Task<Quota> Claude(Account a)
+    private static JsonElement LatestSample(JsonElement samples, DateTimeOffset after)
     {
-        if (a.ThirdParty)
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var cutoff = after.ToUnixTimeMilliseconds();
+        return samples.EnumerateArray().Where(s => s.Number("t") > cutoff && s.Number("t") <= now)
+            .OrderByDescending(s => s.Number("t")).FirstOrDefault();
+    }
+
+    private async Task<Quota> Claude(Account a, Slot slot)
+    {
+        if (slot.Login.ThirdParty)
             return new([], DateTimeOffset.UtcNow, "第三方网关 · 未提供官方订阅额度");
-        var root = clients.ClaudeRoot(a);
+        var root = slot.Login.Profile;
         var cfgFile = Path.Combine(root, "config.json");
         var stateFile = Path.Combine(root, "Local State");
         if (!File.Exists(cfgFile) || !File.Exists(stateFile))
             throw new IOException("尚无可读取的 Claude 登录授权。");
         using var cfg = JsonDocument.Parse(File.ReadAllText(cfgFile));
+        var account = cfg.RootElement.Text("lastKnownAccountUuid").Trim();
+        if (account != slot.Login.Owner)
+        {
+            lock (slots)
+                if (slots.GetValueOrDefault(a.Id) == slot)
+                    slots[a.Id] = new(slot.Login with { Owner = account }, DateTimeOffset.UtcNow);
+            throw new IOException("登录状态已变化，请刷新额度。");
+        }
         using var state = JsonDocument.Parse(File.ReadAllText(stateFile));
         var encryptedKey = Convert.FromBase64String(state.RootElement.At("os_crypt").Text("encrypted_key"));
         if (encryptedKey.Length < 6 || System.Text.Encoding.ASCII.GetString(encryptedKey, 0, 5) != "DPAPI")
@@ -308,16 +400,13 @@ public sealed class QuotaService(Clients clients, DshService? dsh = null)
             using (var aes = new AesGcm(key, 16))
                 aes.Decrypt(raw.AsSpan(3, 12), raw.AsSpan(15, raw.Length - 31), raw.AsSpan(raw.Length - 16), plain);
             using var tokens = JsonDocument.Parse(plain);
-            var account = cfg.RootElement.Text("lastKnownAccountUuid");
-            if (account.Length == 0)
-                throw new IOException("无法确认 Claude 当前账号。");
             string org = "";
             var historyFile = Path.Combine(root, "plan-usage-history.json");
             if (File.Exists(historyFile))
             {
                 using var h = JsonDocument.Parse(File.ReadAllText(historyFile));
                 if (h.RootElement.At("samples").ValueKind == JsonValueKind.Array)
-                    org = h.RootElement.At("samples").EnumerateArray().OrderByDescending(s => s.Number("t")).FirstOrDefault().Text("org");
+                    org = LatestSample(h.RootElement.At("samples"), slot.After).Text("org");
             }
 
             var candidates = tokens.RootElement.EnumerateObject().Where(p => p.Name.StartsWith("acct:" + account + "|", StringComparison.Ordinal) && p.Name.Contains(":https://api.anthropic.com:", StringComparison.Ordinal) && p.Name.Split(":https://api.anthropic.com:")[1].Split(' ').Contains("user:profile") && p.Value.Number("expiresAt") > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 30000).ToList();

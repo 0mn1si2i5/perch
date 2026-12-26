@@ -18,7 +18,38 @@ jobs:
         with:
           dotnet-version: 10.0.x
       - run: windows/script/build.ps1 -Action Test
-      - run: windows/script/build.ps1 -Action Publish
+      - name: Package Windows and verify the installed layout
+        shell: pwsh
+        run: |
+          windows/script/build.ps1 -Action Package
+          $version = (Get-Content windows/VERSION -Raw).Trim()
+          $out = Resolve-Path dist.noindex/windows/releases
+          $zip = Join-Path $out "Perch-Windows-$version-x64.zip"
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+          if ((Get-Content "$out/SHA256SUMS" -Raw).Split(' ')[0] -ne $hash) { throw "Package checksum mismatch" }
+          $dir = Join-Path $env:RUNNER_TEMP 'perch-standalone'
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir
+          $exe = Join-Path $dir 'Perch.exe'
+          if ((Get-Item $exe).VersionInfo.ProductVersion.Split('+')[0] -ne $version) { throw "Wrong binary version" }
+          foreach ($theme in 'light','dark','pox','deepseek') {
+            $shots = Join-Path $env:RUNNER_TEMP "screens/$theme"
+            $p = Start-Process -FilePath $exe -ArgumentList @('--demo','--page','accounts','--theme',$theme,'--screenshot',"`"$shots`"") -PassThru
+            if (!$p.WaitForExit(30000)) { $p.Kill(); throw "Demo timed out on $theme" }
+            if ($p.ExitCode -ne 0 -or !(Test-Path "$shots/*-accounts.png")) {
+              if (Test-Path "$shots/error.txt") { Get-Content "$shots/error.txt" }
+              throw "Unable to display $theme accounts"
+            }
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Perch-Windows-screens
+          path: ${{ runner.temp }}/screens
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Perch-Windows-package
+          path: dist.noindex/windows/releases
+          if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Perch-Windows-preview

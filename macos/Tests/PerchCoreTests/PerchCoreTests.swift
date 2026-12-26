@@ -77,6 +77,33 @@ final class PerchCoreTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: history), originalHistory)
     }
 
+    func testMalformedToolDoesNotFreezeOtherThreads() throws {
+        let home = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let other = UUID().uuidString
+        let history = home.appendingPathComponent("thread_history_1.sqlite")
+        try createDB(home.appendingPathComponent("state_5.sqlite"), sql: """
+            CREATE TABLE threads(id TEXT,name TEXT,title TEXT,updated_at INTEGER,recency_at INTEGER,archived INTEGER,agent_path TEXT);
+            INSERT INTO threads VALUES('\(id)','a','',2000,2000,0,NULL),('\(other)','b','',1999,1999,0,NULL);
+            """)
+        try createDB(history, sql: """
+            CREATE TABLE thread_turns(thread_id TEXT,turn_id TEXT,status TEXT,started_at INTEGER,completed_at INTEGER,rollout_ordinal INTEGER);
+            CREATE TABLE thread_items(thread_id TEXT,turn_id TEXT,item_type TEXT,item_json TEXT,rollout_ordinal INTEGER);
+            INSERT INTO thread_turns VALUES('\(id)','t','inProgress',1999,NULL,1),('\(other)','t','inProgress',1999,NULL,1);
+            INSERT INTO thread_items SELECT thread_id,'t','mcpToolCall','{"tool":"request_user_input","status":"inProgress"}',2 FROM thread_turns;
+            """)
+        let reader = CodexReader(home: home)
+        let now = Date(timeIntervalSince1970: 2002)
+        XCTAssertEqual(reader.read(appRunning: true, now: now).tasks.map(\.status), [.waiting, .waiting])
+        try createDB(history, sql: """
+            INSERT INTO thread_items VALUES('\(id)','t','dynamicToolCall','{',3);
+            UPDATE thread_turns SET status='completed',completed_at=2001 WHERE thread_id='\(other)';
+            """)
+        let tasks = reader.read(appRunning: true, now: now).tasks
+        XCTAssertEqual(tasks.first { $0.id == id }?.status, .running)
+        XCTAssertEqual(tasks.first { $0.id == other }?.status, .completed)
+    }
+
     func testReaderKeepsRolloutPathWhenSchemaHasIt() throws {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)

@@ -63,9 +63,11 @@ public final class CodexReader {
             // Only inspect structured tool names/status, never tool arguments or response text.
             let waitingRows = query("""
                 SELECT json_extract(item_json, '$.tool'), json_extract(item_json, '$.status')
-                FROM thread_items WHERE thread_id = ?1 AND item_type IN ('mcpToolCall', 'dynamicToolCall')
-                AND turn_id = (SELECT turn_id FROM thread_turns WHERE thread_id = ?1 ORDER BY rollout_ordinal DESC LIMIT 1)
-                ORDER BY rollout_ordinal DESC LIMIT 1
+                FROM (
+                    SELECT item_json FROM thread_items WHERE thread_id = ?1 AND item_type IN ('mcpToolCall', 'dynamicToolCall')
+                    AND turn_id = (SELECT turn_id FROM thread_turns WHERE thread_id = ?1 ORDER BY rollout_ordinal DESC LIMIT 1)
+                    ORDER BY rollout_ordinal DESC LIMIT 1
+                ) WHERE json_valid(item_json)
                 """, id)
             let waitingRow = waitingRows.map { $0.first } ?? lastRows[id]?.waiting
             seen[id] = (turn, waitingRow)

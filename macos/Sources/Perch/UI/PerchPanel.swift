@@ -22,7 +22,8 @@ struct PerchPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Text(title).font(.system(size: 14, weight: .semibold))
+                Text(title).font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                if page == .accounts { waitingMenu }
                 Spacer(minLength: 0)
                 if page == .accounts, let insights = perch.insights {
                     insightsBadge(insights)
@@ -39,16 +40,16 @@ struct PerchPanel: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             if let message = perch.message {
                 HStack(alignment: .top, spacing: 6) {
-                    Text(message).font(.system(size: 11)).foregroundStyle(.orange)
+                    Text(message).font(.callout).foregroundStyle(ReadableStatusColor.amber)
                         .lineLimit(2).help(message)
                     Spacer(minLength: 0)
-                    Button { perch.dismissMessage() } label: { Image(systemName: "xmark") }
-                        .buttonStyle(.plain).font(.system(size: 10)).foregroundStyle(.secondary).help("关闭提示")
+                    Button { perch.dismissMessage() } label: { Image(systemName: "xmark").frame(width: 22, height: 22).contentShape(Rectangle()) }
+                        .buttonStyle(.plain).font(.system(size: 10)).foregroundStyle(.secondary).accessibilityLabel("关闭提示").help("关闭提示")
                 }
             }
             Divider()
             HStack(spacing: 14) {
-                Button { toggle(.newAccount) } label: { Label("新建账号", systemImage: "plus") }
+                Button { toggle(.newAccount) } label: { Label("新建账号", systemImage: "plus").frame(height: 24) }
                     .foregroundStyle(page == .newAccount ? accent : Color.secondary)
                 Spacer()
                 Button { toggle(.info) } label: { footerIcon("info.circle") }
@@ -98,6 +99,39 @@ struct PerchPanel: View {
         page = page == destination ? .accounts : destination
     }
 
+    @ViewBuilder
+    private var waitingMenu: some View {
+        let sections = perch.waitingSections
+        if !sections.isEmpty {
+            let count = sections.reduce(0) { $0 + $1.rows.count }
+            Menu {
+                ForEach(sections, id: \.account.id) { section in
+                    Section {
+                        ForEach(section.rows) { row in
+                            Button {
+                                if let current = perch.waitingSession(row.id, in: section.account) {
+                                    perch.open(current.row, in: current.account)
+                                }
+                            } label: {
+                                Text(verbatim: row.title)
+                            }
+                        }
+                    } header: {
+                        Text(verbatim: "\(section.account.app.displayName) · \(perch.title(for: section.account))")
+                    }
+                }
+            } label: {
+                Text("待回应 \(count)").font(.callout.weight(.medium))
+                    .foregroundStyle(ReadableStatusColor.amber)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .accessibilityLabel("等你回应的会话")
+            .accessibilityValue("\(count) 条")
+            .help("查看最近会话中的待回应项，包含折叠的分组")
+        }
+    }
+
     private func insightsBadge(_ insights: InsightsSummary) -> some View {
         Button {
             if perch.insightsReportURL != nil {
@@ -116,7 +150,6 @@ struct PerchPanel: View {
             .foregroundStyle(.secondary)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
-            .background(Color.primary.opacity(0.07), in: Capsule())
             .frame(maxWidth: 180, alignment: .trailing)
         }
         .buttonStyle(.plain)
@@ -139,14 +172,18 @@ struct PerchPanel: View {
     }
 
     private var cards: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 6) {
             if perch.accounts.isEmpty {
-                Text("还没有账号。点下面的“新建账号”添加一个。").font(.system(size: 11)).foregroundStyle(.secondary)
+                Text("还没有账号，从下方新建。")
+                    .font(.callout).foregroundStyle(.secondary).padding(.vertical, 12)
             }
             ForEach(perch.groups, id: \.app) { group in
                 GroupHeader(perch: perch, app: group.app, count: group.accounts.count)
                 if !perch.collapsedApps.contains(group.app) {
-                    ForEach(group.accounts) { AccountCard(perch: perch, account: $0) }
+                    ForEach(group.accounts) { account in
+                        if account.id != group.accounts.first?.id { Divider() }
+                        AccountCard(perch: perch, account: account)
+                    }
                 }
             }
         }
@@ -200,7 +237,7 @@ struct GroupHeader: View {
             if let icon = perch.icon(for: app) {
                 Image(nsImage: icon).resizable().frame(width: 16, height: 16)
             }
-            Text(app.displayName).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+            Text(app.displayName).font(.callout.weight(.medium)).foregroundStyle(.secondary)
             if collapsed {
                 Text("\(count)").font(.system(size: 10)).foregroundStyle(.tertiary)
             }
@@ -208,10 +245,13 @@ struct GroupHeader: View {
             Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(.tertiary)
                 .rotationEffect(.degrees(collapsed ? -90 : 0))
         }
-        .padding(.horizontal, 4).padding(.vertical, 3)
+        .padding(.horizontal, 4).padding(.vertical, 4)
         .contentShape(Rectangle())
         .background(targeted ? Color.primary.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 6))
-        .onTapGesture { withAnimation(.easeInOut(duration: 0.15)) { perch.toggleCollapsed(app) } }
+        .modifier(PanelRow { withAnimation(.easeInOut(duration: 0.15)) { perch.toggleCollapsed(app) } })
+        .accessibilityLabel(app.displayName)
+        .accessibilityValue(collapsed ? "已收起，\(count) 个账号"
+                                      : "已展开")
         .help(collapsed ? "展开 \(app.displayName)" : "收起 \(app.displayName)；拖动可调整分组顺序")
         .draggable(PanelDrag.group(app)) { DragChip(title: app.displayName) }
         .dropDestination(for: String.self) { items, _ in

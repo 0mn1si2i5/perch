@@ -91,6 +91,50 @@ final class ProviderIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testWaitingMenuKeepsAccountsSeparateAndDropsResolvedSessions() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("perch-waiting-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeStore(root)
+        try store.load()
+        let model = makeModel(store)
+        let now = Date()
+        func account(_ name: String) -> Account {
+            Account(id: name, name: name, app: .gemini, profilePath: root.path, sessionRoot: root.path,
+                    createdAt: now, lastLaunchedAt: nil, localProvider: .init(kind: .terminal, target: "/usr/bin/true"))
+        }
+        let first = account("B"), second = account("A")
+        model.accounts = [first, second]
+        model.localSessions[first.id] = [
+            .init(id: "active", title: "运行中", path: root.path, updatedAt: now, status: .running),
+            .init(id: "same", title: "第一条", path: root.path, updatedAt: now, status: .waiting),
+            .init(id: "done", title: "已完成", path: root.path, updatedAt: now, status: .completed)
+        ]
+        model.localSessions[second.id] = [
+            .init(id: "same", title: "第二条", path: root.path, updatedAt: now, status: .waiting),
+            .init(id: "failed", title: "失败", path: root.path, updatedAt: now, status: .failed)
+        ]
+        XCTAssertEqual(model.waitingSections.map(\.account.id), [first.id, second.id])
+        XCTAssertEqual(model.waitingSections.flatMap(\.rows).map(\.title), ["第一条", "第二条"])
+        model.localSessions[first.id]?.append(
+            .init(id: "next", title: "另一个问题", path: root.path, updatedAt: now, status: .waiting)
+        )
+        XCTAssertTrue(model.moveSession("next", before: "same", in: first))
+        XCTAssertEqual(model.waitingSections.first?.rows.map(\.id), ["next", "same"])
+        XCTAssertNil(model.waitingSession("active", in: first))
+        XCTAssertEqual(model.waitingSession("same", in: second)?.row.title, "第二条")
+        XCTAssertNil(model.waitingSession("failed", in: second))
+        var moved = first
+        moved.profilePath = root.appendingPathComponent("relocated").path
+        XCTAssertNil(model.waitingSession("same", in: moved))
+        model.localSessions[first.id] = []
+        XCTAssertNil(model.waitingSession("same", in: first))
+        XCTAssertEqual(model.waitingSections.map(\.account.id), [second.id])
+        model.accounts = [first]
+        XCTAssertNil(model.waitingSession("same", in: second))
+        XCTAssertTrue(model.waitingSections.isEmpty)
+    }
+
+    @MainActor
     func testOptionalSyntheticProviderPreviews() async throws {
         guard let output = ProcessInfo.processInfo.environment["PERCH_PROVIDER_PREVIEW_DIR"] else {
             throw XCTSkip("Set PERCH_PROVIDER_PREVIEW_DIR to export synthetic provider UI previews")
@@ -107,14 +151,34 @@ final class ProviderIntegrationTests: XCTestCase {
         _ = NSApplication.shared
         try render(NewAccountView(perch: model) {}, to: directory.appendingPathComponent("new-account.png"))
         let usageAccount = Account(id: "preview-usage", name: "示例 Antigravity", app: .antigravity,
-                                   profilePath: "", sessionRoot: "", createdAt: Date(), lastLaunchedAt: nil,
+                                   profilePath: root.path, sessionRoot: root.path, createdAt: Date(), lastLaunchedAt: nil,
                                    localProvider: .init(kind: .terminal, target: "/usr/bin/true"))
+        XCTAssertFalse(model.dataMissing(usageAccount))
+        model.accounts = [usageAccount, local]
+        let now = Date()
+        model.localSessions[local.id] = [
+            .init(id: "s1", title: "对比两版首页的加载时间", path: root.path, updatedAt: now, status: .running),
+            .init(id: "s2", title: "补齐多语言界面的空状态和键盘导航", path: root.path,
+                  updatedAt: now.addingTimeInterval(-720), status: .waiting),
+            .init(id: "s3", title: "整理发版说明", path: root.path, updatedAt: now.addingTimeInterval(-5400), status: .completed)
+        ]
+        model.localSessions[usageAccount.id] = [
+            .init(id: "s4", title: "预览账号面板", path: root.path, updatedAt: now.addingTimeInterval(-240), status: .failed)
+        ]
         model.providerUsage[usageAccount.id] = .init(metrics: [
-            .init(label: "Gemini Models · 每周", remainingPercent: 96.8, resetsAt: Date(timeIntervalSince1970: 1_792_000_000)),
-            .init(label: "Gemini Models · 5 小时", remainingPercent: 98.4, resetsAt: Date(timeIntervalSince1970: 1_792_000_000)),
-            .init(label: "Claude and GPT models · 每周", remainingPercent: 100),
-            .init(label: "Claude and GPT models · 5 小时", remainingPercent: 100)
+            .init(label: "Gemini Models · 每周", remainingPercent: 6.8, resetsAt: now.addingTimeInterval(187200)),
+            .init(label: "Gemini Models · 5 小时", remainingPercent: 68.4, resetsAt: now.addingTimeInterval(5400)),
+            .init(label: "Argon · 每周", remainingPercent: 100)
         ], summary: "Antigravity 实时额度", authenticationVerified: true)
+        let suite = "perch-panel-preview-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let pet = PetModel(defaults: defaults)
+        for scheme in [ColorScheme.light, .dark] {
+            let name = scheme == .dark ? "panel-dark.png" : "panel-light.png"
+            try render(PerchPanel(perch: model, pet: pet), to: directory.appendingPathComponent(name),
+                       panel: true, scheme: scheme)
+        }
         try render(VStack(spacing: 10) {
             AccountCard(perch: model, account: usageAccount)
             ProviderUsageView(usage: .init(metrics: [
@@ -137,18 +201,21 @@ final class ProviderIntegrationTests: XCTestCase {
     }
 
     @MainActor
-    private func render<Content: View>(_ content: Content, to url: URL) throws {
+    private func render<Content: View>(_ content: Content, to url: URL, panel: Bool = false,
+                                             scheme: ColorScheme = .light) throws {
         // 304 pt is the real 340 pt panel's inner content width. Export full content to inspect wrapping.
         let view = NSHostingView(rootView: content
-            .frame(width: 304, alignment: .leading)
-            .padding(18)
-            .background(Color.white)
-            .environment(\.colorScheme, .light))
+            .frame(width: panel ? 340 : 304, alignment: .leading)
+            .padding(panel ? 0 : 18)
+            .background(scheme == .dark ? Color(white: 0.14) : Color.white)
+            .environment(\.colorScheme, scheme))
         let size = view.fittingSize
         XCTAssertEqual(size.width, 340, accuracy: 1)
         XCTAssertGreaterThan(size.height, 100)
+        if panel { XCTAssertEqual(size.height, 570, accuracy: 1) }
         view.frame = NSRect(origin: .zero, size: size)
         let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
         window.contentView = view
         view.layoutSubtreeIfNeeded()
         let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))

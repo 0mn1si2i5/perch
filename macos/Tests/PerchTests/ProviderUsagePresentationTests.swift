@@ -20,14 +20,18 @@ final class ProviderUsagePresentationTests: XCTestCase {
         XCTAssertTrue(windows[0].hasReset(now: shortReset))
     }
 
-    func testSeparatePoolKeepsItsNameAfterMainWindowOfSameDuration() {
+    func testSeparatePoolsNameEveryWindowAndKeepTheMainPoolFirst() {
         let windows = ProviderUsagePresentation.windows(usage([
             .init(label: "Argon · 每周", remainingPercent: 98),
+            .init(label: "Argon · 5 小时", remainingPercent: 21),
             .init(label: "Gemini Models · 每周", remainingPercent: 96),
             .init(label: "Gemini Models · 5 小时", remainingPercent: 100)
         ]))
-        XCTAssertEqual(windows.map(\.label), ["5h", "周", "Argon 周"])
-        XCTAssertEqual(windows.map(\.usedPercent), [0, 4, 2])
+        XCTAssertEqual(windows.map(\.label), ["Gemini 5h", "Gemini 周", "Argon 5h", "Argon 周"])
+        XCTAssertEqual(windows.map(\.usedPercent), [0, 4, 79, 2])
+        let display = QuotaDisplay(value: .windows(windows), observedAt: nil, cached: false, liveFailure: nil)
+        XCTAssertEqual(QuotaCell.cells(windows, for: display).map(\.title),
+                       ["Gemini · 5h", "Gemini · 每周", "Argon · 5h", "Argon · 每周"])
     }
 
     func testUnknownModelDurationIsNotInventedAndTimeWindowsDoNotDuplicateAsSummaryRows() {
@@ -37,7 +41,52 @@ final class ProviderUsagePresentationTests: XCTestCase {
             .init(label: "gemini-model", remainingPercent: 70)
         ])
         XCTAssertEqual(ProviderUsagePresentation.windows(sample).map(\.usedPercent), [100, 0])
-        XCTAssertEqual(ProviderUsagePresentation.rows(sample), [.init(label: "gemini-model", value: "30%", unit: nil)])
+        XCTAssertEqual(ProviderUsagePresentation.rows(sample), [.init(label: "gemini-model", value: "剩余 70%", unit: nil)])
+    }
+
+    func testAClaudeCacheGapIsDifferentFromAnExpiredOrEmptyWindow() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let week = QuotaWindow(minutes: 10080, usedPercent: 100, resetsAt: now.addingTimeInterval(30))
+        let cache = QuotaDisplay(value: .windows([week]), observedAt: now, cached: true, liveFailure: nil, isClaude: true)
+        let cells = QuotaCell.cells([week], for: cache)
+        XCTAssertEqual(cells.map(\.title), ["5 小时", "每周"])
+        XCTAssertNil(cells[0].window)
+        XCTAssertNil(cells[0].remaining(at: now))
+        XCTAssertEqual(cells[1].remaining(at: now), 0)
+        XCTAssertNil(cells[1].remaining(at: now.addingTimeInterval(30)))
+        let other = QuotaDisplay(value: .windows([week]), observedAt: now, cached: true, liveFailure: nil)
+        XCTAssertEqual(QuotaCell.cells([week], for: other).map(\.title), ["每周"])
+    }
+
+    func testExpirySchedulesTheLastResetEvenWhenThePanelStaysOpen() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let first = now.addingTimeInterval(4)
+        let last = now.addingTimeInterval(17)
+        let schedule = QuotaSchedule(resets: [last, now.addingTimeInterval(-2), first, last])
+        XCTAssertEqual(Array(schedule.entries(from: now, mode: .normal).prefix(4)), [now, first, last, .distantFuture])
+        let expired = last.addingTimeInterval(1)
+        XCTAssertEqual(Array(schedule.entries(from: expired, mode: .normal).prefix(2)), [expired])
+        let fixed = QuotaSchedule(resets: [now.addingTimeInterval(2 * 86400)])
+        XCTAssertEqual(Array(fixed.entries(from: now, mode: .normal).prefix(2)), [now, now.addingTimeInterval(86401)])
+    }
+
+    func testUnrecognizedExpiredWindowCannotLeakThroughRowOrHover() {
+        let sample = usage([
+            .init(label: "Gemini Models · 特别周期", remainingPercent: 61, resetsAt: .distantPast),
+            .init(label: "Argon · 每周", remainingPercent: 48, resetsAt: .distantPast),
+            .init(label: "附加项", remainingPercent: 20, resetsAt: .distantFuture)
+        ])
+        XCTAssertEqual(ProviderUsagePresentation.rows(sample).map(\.value), ["已重置", "剩余 20%"])
+        let details = ProviderUsagePresentation.details(sample)
+        XCTAssertFalse(details.contains("61.0%"))
+        XCTAssertFalse(details.contains("48.0%"))
+        XCTAssertTrue(details.contains("剩余 20.0%"))
+        let empty = usage([.init(label: "附加项", remainingPercent: 0)])
+        XCTAssertTrue(ProviderUsagePresentation.rows(empty).first?.lowRemaining == true)
+    }
+
+    func testRemainingQuotaDistinguishesVeryLowFromEmpty() {
+        XCTAssertEqual([0, 0.3, 7, 99.7, 100].map(QuotaFormat.percent), ["0%", "<1%", "7%", ">99%", "100%"])
     }
 
     func testProviderFailureUsesExistingCacheFreshnessWithoutChangingObservedTime() {
